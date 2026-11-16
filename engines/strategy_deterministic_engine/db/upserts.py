@@ -271,6 +271,17 @@ WHERE strategy_deterministic_engine_runs.status <> 'COMPLETED'
        AND strategy_deterministic_engine_runs.input_exclusion_count IS NULL
        AND strategy_deterministic_engine_runs.input_exclusions_json IS NULL
    )
+   OR (
+       :supersede_acquisition_id IS NOT NULL
+       AND strategy_deterministic_engine_runs.historical_acquisition_id = :supersede_acquisition_id
+       AND strategy_deterministic_engine_runs.generated_by_user_id = :generated_by_user_id
+       AND EXISTS (
+           SELECT 1 FROM recommendation_snapshots snapshot
+           WHERE snapshot.source_run_id = strategy_deterministic_engine_runs.id
+             AND snapshot.source_historical_acquisition_id = :supersede_acquisition_id
+             AND snapshot.capture_state = 'CAPTURED'
+       )
+   )
 RETURNING id
 """)
 
@@ -331,6 +342,7 @@ def persist_strict_trend_preparation(
     acquisition: dict,
     batch_size: int = 500,
     allow_unverified_completed_restart: bool = False,
+    supersede_acquisition_id: str | None = None,
 ) -> int:
     """Atomically persist exact-date rows and their requested-universe audit."""
     with engine.begin() as conn:
@@ -363,6 +375,7 @@ def persist_strict_trend_preparation(
                     allow_unverified_completed_restart
                 ),
                 "historical_acquisition_id": acquisition["id"],
+                "supersede_acquisition_id": supersede_acquisition_id,
             },
         ).fetchone()
         if run_row is None:

@@ -377,6 +377,15 @@ class HistoricalBackfillContractTests(unittest.TestCase):
         )
         return result, equity
 
+    def test_replay_fetches_warmup_before_oldest_cutpoint_without_extra_versions(self):
+        _, equity = self._coherent_history_result("ABC", [100, 101, 102, 103, 104])
+        equity.build_raw_bars_for_symbol_asof.assert_called_once()
+        args = equity.build_raw_bars_for_symbol_asof.call_args.kwargs
+        self.assertGreaterEqual(args["hourly_lookback_days"], 148)
+        self.assertEqual(equity.evaluate_raw_bars_asof.call_count, 5)
+        _, single = self._coherent_history_result("ABC", [100])
+        self.assertEqual(single.build_raw_bars_for_symbol_asof.call_args.kwargs["hourly_lookback_days"], 120)
+
     def test_intraday_coverage_preserves_cutoff_for_daily_and_historical_runs(self):
         for historical in (False, True):
             for latest, accepted in (("14:15", True), ("13:15", False)):

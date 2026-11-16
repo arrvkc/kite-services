@@ -347,6 +347,11 @@ class EquityTrendHistoryRunner:
         if history_days <= 0:
             raise ValueError("history_days must be positive.")
 
+        # A multi-session replay needs warm-up before its oldest cut point,
+        # not only before the target. Calendar headroom preserves the existing
+        # 480-hour eligibility requirement without mixing acquisition versions.
+        hourly_lookback_days += 7 * (history_days - 1)
+
         # Acquire the complete daily/hourly source once.  Every historical cut
         # point below is a slice of this exact version, so a run cannot stitch
         # together different Zerodha historical revision bases.

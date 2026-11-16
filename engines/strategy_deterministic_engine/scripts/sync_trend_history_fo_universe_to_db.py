@@ -239,6 +239,10 @@ def build_argument_parser() -> argparse.ArgumentParser:
             "exact-input provenance is entirely absent."
         ),
     )
+    parser.add_argument(
+        "--supersede-acquisition", type=lambda value: str(uuid.UUID(value)),
+        help="Explicitly revise only this exact captured historical acquisition; retain prior immutable evidence.",
+    )
     parser.add_argument("--dry-run", action="store_true")
     return parser
 
@@ -812,6 +816,7 @@ def main() -> None:
                 allow_unverified_completed_restart=(
                     args.restart_unverified_completed_run
                 ),
+                supersede_acquisition_id=args.supersede_acquisition,
                 acquisition={
                     "id": acquisition_id,
                     "source_account": args.user_id,
