@@ -199,6 +199,42 @@ class NseTradingSessionProvider:
             evidence.checked_at, "PREVIOUS_SESSION_SEARCH_EXHAUSTED",
         )
 
+    def _resolve_without_live_metadata(
+        self, target_date: date, checked_at: datetime, local_today: date,
+        holidays: set[date] | None,
+    ) -> NseTradingSessionEvidence:
+        """Use conclusive final evidence; never infer closure from transport failure."""
+        try:
+            catalog = self._final_close_provider.fetch_cash(target_date)
+        except NseFinalCloseNotPublished:
+            # Require an explicit absent archive plus an elapsed weekend or
+            # verified holiday. Fetch first to preserve any special session.
+            if target_date < local_today and (
+                target_date.weekday() >= 5 or target_date in (holidays or set())
+            ):
+                return NseTradingSessionEvidence(
+                    target_date, "CM", SessionClassification.NO_TRADING_SESSION,
+                    SessionReadiness.NO_SESSION, None, None,
+                    "NSE_FINAL_ARCHIVE", "-", checked_at,
+                    "NO_OFFICIAL_TRADING_SESSION",
+                )
+        except NseFinalCloseUnavailable:
+            pass
+        else:
+            if catalog.session_date == target_date:
+                return NseTradingSessionEvidence(
+                    target_date, "CM", self._classification(target_date, holidays or set()),
+                    SessionReadiness.COMPLETE, None, None,
+                    "NSE_FINAL_ARCHIVE", catalog.source_sha256, checked_at,
+                    "OFFICIAL_FINAL_ARCHIVE_AVAILABLE",
+                )
+        return NseTradingSessionEvidence(
+            target_date, "CM", SessionClassification.UNRESOLVED,
+            SessionReadiness.UNRESOLVED, None, None,
+            "NSE_OFFICIAL_SESSION_METADATA+NSE_FINAL_ARCHIVE", "-", checked_at,
+            "SESSION_METADATA_UNAVAILABLE",
+        )
+
     def resolve(
         self,
         target_date: date,
@@ -223,23 +259,15 @@ class NseTradingSessionProvider:
                 "FUTURE_SESSION_DATE",
             )
 
+        holidays = None
         try:
             holidays_payload, holidays_hash = self._json(NSE_HOLIDAY_URL)
-            market_payload, market_hash = self._json(NSE_MARKET_STATUS_URL)
             holidays = self._holiday_dates(holidays_payload)
+            market_payload, market_hash = self._json(NSE_MARKET_STATUS_URL)
             market = self._capital_market_state(market_payload)
         except NseTradingSessionUnavailable:
-            return NseTradingSessionEvidence(
-                target_date,
-                "CM",
-                SessionClassification.UNRESOLVED,
-                SessionReadiness.UNRESOLVED,
-                None,
-                None,
-                "NSE_OFFICIAL_SESSION_METADATA",
-                "-",
-                checked_at,
-                "SESSION_METADATA_UNAVAILABLE",
+            return self._resolve_without_live_metadata(
+                target_date, checked_at, local_today, holidays
             )
 
         classification = self._classification(target_date, holidays)

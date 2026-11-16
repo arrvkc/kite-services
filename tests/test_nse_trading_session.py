@@ -2,6 +2,7 @@ from datetime import date, datetime, timezone
 from unittest.mock import MagicMock
 
 import requests
+import pytest
 
 from services.nse_final_close import (
     NseFinalCloseCatalog,
@@ -264,3 +265,103 @@ def test_previous_session_preserves_special_sunday_archive():
     assert evidence.session_date == date(2026, 9, 20)
     assert evidence.classification == SessionClassification.SPECIAL_SESSION
     assert evidence.readiness == SessionReadiness.COMPLETE
+
+
+def unavailable_live_provider(target, final=None, endpoint=NSE_HOLIDAY_URL):
+    p = provider([], market("18-Sep-2026 15:30", "Close"), final)
+    original = p._session.get.side_effect
+
+    def get(url, **kwargs):
+        if url == endpoint:
+            denied = requests.Response()
+            denied.status_code = 403
+            raise requests.HTTPError("Forbidden", response=denied)
+        return original(url, **kwargs)
+
+    p._session.get.side_effect = get
+    return p
+
+
+@pytest.mark.parametrize("endpoint", [NSE_HOLIDAY_URL, NSE_MARKET_STATUS_URL])
+def test_final_archive_completes_when_either_live_api_returns_403(endpoint):
+    target = date(2026, 9, 18)
+    catalog = final_catalog(target)
+    p = unavailable_live_provider(target, catalog, endpoint)
+    evidence = p.resolve(target, now=NOW)
+    assert evidence.session_date == target
+    assert evidence.readiness == SessionReadiness.COMPLETE
+    assert evidence.classification == SessionClassification.NORMAL_SESSION
+    assert evidence.source == "NSE_FINAL_ARCHIVE"
+    assert evidence.provenance == catalog.source_sha256
+    p._final_close_provider.fetch_cash.assert_called_once_with(target)
+
+
+def test_final_archive_completes_when_live_schema_is_invalid():
+    target = date(2026, 9, 18)
+    p = provider([], {}, final_catalog(target))
+    assert p.resolve(target, now=NOW).readiness == SessionReadiness.COMPLETE
+
+
+def test_final_archive_completes_when_live_transport_fails():
+    target = date(2026, 9, 18)
+    p = unavailable_live_provider(target, final_catalog(target))
+    p._session.get.side_effect = requests.ConnectionError("unavailable")
+    assert p.resolve(target, now=NOW).readiness == SessionReadiness.COMPLETE
+
+
+def test_archive_fallback_preserves_special_weekend_session():
+    target = date(2026, 9, 12)
+    evidence = unavailable_live_provider(target, final_catalog(target)).resolve(target, now=NOW)
+    assert evidence.readiness == SessionReadiness.COMPLETE
+    assert evidence.classification == SessionClassification.SPECIAL_SESSION
+
+
+@pytest.mark.parametrize("target", [date(2026, 9, 18), date(2026, 9, 12)])
+def test_live_outage_and_archive_transport_failure_never_skip_session(target):
+    p = unavailable_live_provider(target, NseFinalCloseUnavailable("transport"))
+    assert p.resolve(target, now=NOW).readiness == SessionReadiness.UNRESOLVED
+
+
+def test_live_outage_missing_weekday_archive_remains_unresolved():
+    target = date(2026, 9, 18)
+    p = unavailable_live_provider(target, NseFinalCloseNotPublished("404"))
+    assert p.resolve(target, now=NOW).readiness == SessionReadiness.UNRESOLVED
+
+
+def test_live_outage_previous_session_checks_weekend_archives_before_skipping():
+    p = unavailable_live_provider(date(2026, 9, 18))
+    def fetch(target):
+        if target == date(2026, 9, 18):
+            return final_catalog(target)
+        raise NseFinalCloseNotPublished("404")
+    p._final_close_provider.fetch_cash.side_effect = fetch
+    evidence = p.previous_session(date(2026, 9, 21), now=datetime(2026, 9, 21, tzinfo=timezone.utc))
+    assert evidence.session_date == date(2026, 9, 18)
+    assert evidence.readiness == SessionReadiness.COMPLETE
+    assert [call.args[0] for call in p._final_close_provider.fetch_cash.call_args_list] == [
+        date(2026, 9, 20), date(2026, 9, 19), date(2026, 9, 18)]
+
+
+def test_live_outage_cannot_skip_current_weekend_or_future_date():
+    target = date(2026, 9, 19)
+    p = unavailable_live_provider(target, NseFinalCloseNotPublished("404"))
+    assert p.resolve(target, now=NOW).readiness == SessionReadiness.UNRESOLVED
+    p._final_close_provider.fetch_cash.reset_mock()
+    assert p.resolve(date(2026, 9, 20), now=NOW).reason_code == "FUTURE_SESSION_DATE"
+    p._final_close_provider.fetch_cash.assert_not_called()
+
+
+def test_archive_fallback_rejects_mismatched_session_identity():
+    p = unavailable_live_provider(date(2026, 9, 18), final_catalog(date(2026, 9, 17)))
+    assert p.resolve(date(2026, 9, 18), now=NOW).readiness == SessionReadiness.UNRESOLVED
+
+
+def test_market_outage_preserves_verified_holiday_classification():
+    target = date(2026, 9, 14)
+    for final, readiness in [(final_catalog(target), SessionReadiness.COMPLETE),
+                             (NseFinalCloseNotPublished("404"), SessionReadiness.NO_SESSION)]:
+        p = provider([{"tradingDate": "14-Sep-2026"}], {}, final)
+        evidence = p.resolve(target, now=NOW)
+        assert evidence.readiness == readiness
+        if readiness == SessionReadiness.COMPLETE:
+            assert evidence.classification == SessionClassification.SPECIAL_SESSION
