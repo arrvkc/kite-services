@@ -224,6 +224,24 @@ class ExpiredContractHistoryUnavailableCandidate(RuntimeError):
         super().__init__(f"{evidence.symbol} requires unavailable intraday history for expired contract {evidence.tradingsymbol}.")
 
 
+@dataclass(frozen=True)
+class InsufficientTrendHistoryEvidence:
+    symbol: str
+    target_date: date
+    source_window: CoherentHistoricalWindow
+    required_sessions: int
+    available_sessions: tuple[date, ...]
+
+
+class InsufficientTrendHistoryCandidate(RuntimeError):
+    """Only reconciled, unclassifiable NIFTYFPI short history is governed."""
+    reason = "INSUFFICIENT_TREND_HISTORY"
+
+    def __init__(self, evidence: InsufficientTrendHistoryEvidence):
+        self.evidence = evidence
+        super().__init__(f"{evidence.symbol} has {len(evidence.available_sessions)} of {evidence.required_sessions} required sessions.")
+
+
 class EquityTrendHistoryRunner:
     """
     Reusable runner that builds a daily history of Trend Identifier outputs

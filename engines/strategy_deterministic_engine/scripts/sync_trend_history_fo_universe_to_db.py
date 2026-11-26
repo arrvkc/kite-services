@@ -21,6 +21,9 @@ from engines.strategy_deterministic_engine.adapters.trend_identifier_adapter imp
 )
 from engines.trend_identifier.trend_identifier.runners.equity_trend_history_runner import (
     EquityTrendHistoryRunner,
+    InsufficientTrendHistoryCandidate,
+    InsufficientTrendHistoryEvidence,
+    bars_content_hash,
     NoTradingActivityCandidate,
     TargetDateHistoryUnavailableCandidate,
     TargetIntradayHistoryUnavailableCandidate,
@@ -143,7 +146,57 @@ def expired_contract_exclusion(candidate) -> dict:
     }
 
 
+def insufficient_history_exclusion(candidate) -> dict:
+    evidence = candidate.evidence
+    window = evidence.source_window
+    return {
+        "symbol": evidence.symbol, "reason": candidate.reason,
+        "stage": "TREND_PREPARATION", "target_date": evidence.target_date.isoformat(),
+        "selected_instrument": {"exchange": window.exchange, "tradingsymbol": window.tradingsymbol,
+                                "instrument_token": window.instrument_token},
+        "evidence": {
+            "required_history_sessions": evidence.required_sessions,
+            "available_history_sessions": [day.isoformat() for day in evidence.available_sessions],
+            "available_history_session_count": len(evidence.available_sessions),
+            "all_history_unclassifiable": True, "all_aggregate_scores_null": True,
+            "daily_bar_count": len(window.daily), "hourly_bar_count": len(window.hourly),
+            "daily_content_hash": window.daily_content_hash, "hourly_content_hash": window.hourly_content_hash,
+            "official_source_name": window.finality_source_key, "official_source_hash": window.finality_source_hash,
+            "official_instrument_kind": window.finality_source, "official_close": str(window.finality_close),
+            "finality_status": window.finality_status, "observed_at": window.retrieved_at.isoformat(),
+            "market_session_confirmation": "PREPARED_PEER_TARGET_SESSION",
+        },
+    }
+
+
+def short_history_candidate(result, history_days: int, end_date: date):
+    """Do not turn arbitrary incomplete or classifiable histories into exclusions."""
+    if result.symbol != "NIFTYFPI" or history_days != 5 or len(result.history) >= history_days:
+        return None
+    window = result.source_window
+    if (result.history.empty or not result.history["aggregate_score"].isna().all()
+            or not result.history["internal_state"].eq("UNCLASSIFIABLE").all()
+            or window.symbol != result.symbol or window.target_session_date != end_date
+            or window.exchange != result.exchange or window.tradingsymbol != result.tradingsymbol
+            or window.instrument_token != result.instrument_token
+            or bars_content_hash(window.daily) != window.daily_content_hash
+            or bars_content_hash(window.hourly) != window.hourly_content_hash):
+        raise RuntimeError("Short NIFTYFPI history is not a verified unclassifiable window.")
+    dates = tuple(date.fromisoformat(str(value)) for value in result.history["date"])
+    hourly_dates = tuple(sorted(set(pd.to_datetime(window.hourly["timestamp"], utc=True)
+                                    .dt.tz_convert("Asia/Kolkata").dt.date)))
+    if dates != hourly_dates:
+        raise RuntimeError("Short history dates differ from the complete hourly source.")
+    candidate = InsufficientTrendHistoryCandidate(InsufficientTrendHistoryEvidence(
+        result.symbol, end_date, window, history_days, dates))
+    from engines.strategy_deterministic_engine.scripts.verify_strategy_backfill_inputs import validate_insufficient_history_exclusion
+    validate_insufficient_history_exclusion(insufficient_history_exclusion(candidate), end_date)
+    return candidate
+
+
 def preparation_exclusion(candidate) -> dict:
+    if isinstance(candidate, InsufficientTrendHistoryCandidate):
+        return insufficient_history_exclusion(candidate)
     if isinstance(candidate, ExpiredContractHistoryUnavailableCandidate):
         return expired_contract_exclusion(candidate)
     if isinstance(candidate, NoTradingActivityCandidate):
@@ -196,6 +249,9 @@ def build_strict_preparation_manifest(
                 "Target-date-unavailable evidence did not satisfy the strict contract."
             )
     for candidate in candidates:
+        if isinstance(candidate, InsufficientTrendHistoryCandidate):
+            from engines.strategy_deterministic_engine.scripts.verify_strategy_backfill_inputs import validate_insufficient_history_exclusion
+            validate_insufficient_history_exclusion(preparation_exclusion(candidate), end_date)
         if isinstance(candidate, ExpiredContractHistoryUnavailableCandidate):
             from engines.strategy_deterministic_engine.scripts.verify_strategy_backfill_inputs import validate_expired_contract_exclusion
             validate_expired_contract_exclusion(preparation_exclusion(candidate), end_date)
@@ -607,6 +663,17 @@ def main() -> None:
                 source_window=archived_window,
             )
 
+            candidate = short_history_candidate(result, args.history_days, end_date) if args.strict and end_date is not None else None
+            if candidate is not None:
+                exclusion_candidates.append(candidate)
+                if not args.dry_run:
+                    evidence = build_window_evidence(acquisition_id, args, result)
+                    acquisition_chunks.extend(evidence["chunks"])
+                    acquisition_snapshots.extend(evidence["snapshots"])
+                    acquisition_snapshot_chunks.extend(evidence["snapshot_chunks"])
+                    acquisition_bars.extend(evidence["bars"])
+                print(f"[{index}/{len(symbols)}] EXCLUDED {symbol}: {candidate.reason}", flush=True)
+                continue
             symbol_rows = build_symbol_rows(args, result)
             prepared_symbols.add(symbol)
 

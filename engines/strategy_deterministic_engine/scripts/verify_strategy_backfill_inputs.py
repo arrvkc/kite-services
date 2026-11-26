@@ -246,6 +246,45 @@ def validate_expired_contract_exclusion(exclusion: dict, run_date: date) -> None
         raise RuntimeError("Expired-contract exclusion is incomplete or outside the governed index scope.")
 
 
+def validate_insufficient_history_exclusion(exclusion: dict, run_date: date) -> None:
+    """Accept only the audited NIFTYFPI short-history gap, never missing target evidence."""
+    instrument = exclusion.get("selected_instrument") or {}
+    evidence = exclusion.get("evidence") or {}
+    try:
+        dates = [date.fromisoformat(value) for value in evidence["available_history_sessions"]]
+        observed = datetime.fromisoformat(evidence["observed_at"])
+        close = Decimal(str(evidence["official_close"]))
+        token = int(instrument.get("instrument_token", 0))
+    except (KeyError, TypeError, ValueError, InvalidOperation) as exc:
+        raise RuntimeError("Insufficient-history evidence is invalid.") from exc
+    if (
+        exclusion.get("symbol") != "NIFTYFPI"
+        or exclusion.get("reason") != "INSUFFICIENT_TREND_HISTORY"
+        or exclusion.get("stage") != "TREND_PREPARATION"
+        or exclusion.get("target_date") != run_date.isoformat()
+        or instrument.get("exchange") != "NFO" or token <= 0
+        or not re.fullmatch(r"NIFTYFPI[0-9]{2}[A-Z]{3}FUT", str(instrument.get("tradingsymbol", "")))
+        or evidence.get("required_history_sessions") != 5
+        or not 0 < len(dates) < 5 or dates != sorted(set(dates))
+        or dates[-1] != run_date or any(day > run_date for day in dates)
+        or evidence.get("available_history_session_count") != len(dates)
+        or evidence.get("all_history_unclassifiable") is not True
+        or evidence.get("all_aggregate_scores_null") is not True
+        or evidence.get("finality_status") != "FINALIZED"
+        or evidence.get("official_instrument_kind") != "IDF"
+        or not evidence.get("official_source_name")
+        or not close.is_finite() or close <= 0
+        or observed.tzinfo is None
+        or observed.astimezone(ZoneInfo("Asia/Kolkata")).date() <= run_date
+        or evidence.get("market_session_confirmation") != "PREPARED_PEER_TARGET_SESSION"
+        or any(type(evidence.get(key)) is not int or evidence[key] < len(dates)
+               for key in ("daily_bar_count", "hourly_bar_count"))
+        or any(not re.fullmatch(r"[0-9a-f]{64}", str(evidence.get(key, "")))
+               for key in ("daily_content_hash", "hourly_content_hash", "official_source_hash"))
+    ):
+        raise RuntimeError("Insufficient-history evidence is incomplete or not governed.")
+
+
 def load_input_preparation_manifest(connection, run_date: date, user_id: str) -> dict:
     row = connection.execute(
         text(
@@ -298,7 +337,9 @@ def load_input_preparation_manifest(connection, run_date: date, user_id: str) ->
         if not isinstance(exclusion, dict):
             raise RuntimeError("Strategy input exclusion is malformed.")
         if exclusion.get("stage") == "TREND_PREPARATION":
-            if exclusion.get("reason") == NO_TRADING_ACTIVITY:
+            if exclusion.get("reason") == "INSUFFICIENT_TREND_HISTORY":
+                validate_insufficient_history_exclusion(exclusion, run_date)
+            elif exclusion.get("reason") == NO_TRADING_ACTIVITY:
                 validate_no_trading_exclusion(exclusion, run_date)
             elif exclusion.get("reason") == EXPIRED_CONTRACT_HISTORY_UNAVAILABLE:
                 validate_expired_contract_exclusion(exclusion, run_date)
@@ -455,6 +496,10 @@ def verify_inputs(
         "strategy_input_exclusions": all_exclusions,
         "historical_acquisition_id": preparation["historical_acquisition_id"],
         "historical_acquisition_hash": preparation["historical_acquisition_hash"],
+        "insufficient_trend_history_symbols": sorted(
+            item["symbol"] for item in preparation["exclusions"]
+            if item["reason"] == "INSUFFICIENT_TREND_HISTORY"
+        ),
         "no_trading_activity_count": sum(
             item["reason"] == NO_TRADING_ACTIVITY
             for item in preparation["exclusions"]
