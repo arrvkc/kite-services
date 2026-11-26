@@ -271,7 +271,7 @@ def validate_insufficient_history_exclusion(exclusion: dict, run_date: date) -> 
         or evidence.get("all_history_unclassifiable") is not True
         or evidence.get("all_aggregate_scores_null") is not True
         or evidence.get("finality_status") != "FINALIZED"
-        or evidence.get("official_instrument_kind") != "IDF"
+        or evidence.get("official_instrument_kind") != "NSE_FO_FUT_FINAL"
         or not evidence.get("official_source_name")
         or not close.is_finite() or close <= 0
         or observed.tzinfo is None

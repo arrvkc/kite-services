@@ -23,7 +23,7 @@ def result_for(days=("2026-11-20", "2026-11-23", "2026-11-25")):
         target_session_date=TARGET, retrieved_at=datetime.fromisoformat("2026-11-26T08:00:00+05:30"),
         finality_status="FINALIZED", daily=daily, hourly=hourly,
         daily_content_hash=bars_content_hash(daily), hourly_content_hash=bars_content_hash(hourly),
-        finality_source="IDF", finality_source_key="official-final.zip", finality_source_hash="a" * 64,
+        finality_source="NSE_FO_FUT_FINAL", finality_source_key="official-final.zip", finality_source_hash="a" * 64,
         finality_close=Decimal("100"),
     )
     history = pd.DataFrame(dict(date=list(days), aggregate_score=[None]*len(days), internal_state=["UNCLASSIFIABLE"]*len(days)))
